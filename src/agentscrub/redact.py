@@ -168,10 +168,8 @@ def collect_managed_credential_files() -> list[Path]:
 def collect_files(targets: list[ScanTarget]) -> list[Path]:
     files: list[Path] = []
     for target in targets:
-        for p in target.path.rglob("*"):
-            if not p.is_file() or p.suffix in BINARY_EXTS or p.name.endswith((".db-journal", ".sqlite-journal", ".vscdb-journal")):
-                continue
-            if target.excluded_by_dir(p):
+        for p in target.iter_files():
+            if p.suffix in BINARY_EXTS or p.name.endswith((".db-journal", ".sqlite-journal", ".vscdb-journal")):
                 continue
             if target.excluded_by_name(p) and not is_managed_credential_file(p):
                 continue
@@ -294,7 +292,6 @@ _HIGH_PRECISION_LABELS = frozenset({
     "GitHub PAT", "GitHub OAuth", "GitHub App", "GitHub Token",
     "OpenAI Key", "Anthropic Key",
     "AWS Key",
-    "API Key",
     "GCP Key", "Google Key", "Google OAuth", "Google OAuth Secret",
     "Slack Token", "Slack Webhook",
     "Stripe Key",
@@ -1029,6 +1026,55 @@ def _redact_oversized_line(first: str, inp, out, secrets: frozenset[str]) -> int
         piece = piece_next
 
 
+def _mask_rollout(inp, out, secrets: frozenset[str]) -> int:
+    """Keep Codex's saved line positions valid, including across chunk boundaries."""
+    # Codex seeks into the original UTF-8 rollout. Even reserializing an
+    # unrelated field or normalizing CRLF can move the next record.
+    tokens = sorted((s for s in secrets if s and not re.search(r'["\\\r\n]', s)),
+                    key=len, reverse=True)
+    if not tokens:
+        return 0
+    # Consume JSON escapes as units so a quote in a message cannot end the
+    # string. Match literal values without changing keys or punctuation.
+    pattern = re.compile(r'\\u[0-9a-fA-F]{4}|\\.|"|[{}\[\],:]|(' +
+                         "|".join(map(re.escape, tokens)) + ")")
+    keep = max(6, len(tokens[0]))
+    containers = []
+    quoted = key = False
+    pending = ""
+    count = 0
+    while True:
+        piece = inp.read(_MAX_JSON_LINE_CHARS)
+        text = pending + piece
+        limit = max(0, len(text) - keep) if piece else len(text)
+        start = 0
+        for match in pattern.finditer(text):
+            if match.start() >= limit:
+                break
+            mark = match.group()
+            if match[1] and quoted and not key:
+                if out:
+                    out.write(text[start:match.start()])
+                    out.write("*" * len(mark.encode()))
+                start = match.end()
+                count += 1
+            elif mark == '"':
+                quoted = not quoted
+            elif not quoted:
+                if mark in "[{":
+                    containers.append(mark)
+                elif mark in "]}" and containers:
+                    containers.pop()
+                key = mark in "{," and containers[-1:] == ["{"]
+            # Never split an escape or a matched token at the block edge.
+            limit = max(limit, match.end())
+        if out:
+            out.write(text[start:limit])
+        pending = text[limit:]
+        if not piece:
+            return count
+
+
 def redact_file(args: tuple) -> tuple[str, int, str | None]:
     """Worker — must be top-level for multiprocessing.Pool pickling.
 
@@ -1038,6 +1084,10 @@ def redact_file(args: tuple) -> tuple[str, int, str | None]:
     """
     path_str, secrets, dry_run = args
     path = Path(path_str)
+    rollout = path.match("rollout-*.jsonl") and any(
+        parent.name in {"sessions", "archived_sessions"} and parent.parent.name == ".codex"
+        for parent in path.parents
+    )
     suffix = path.suffix or ".tmp"
     tmp = path.with_suffix(suffix + ".agentscrub_tmp")
     try:
@@ -1046,9 +1096,12 @@ def redact_file(args: tuple) -> tuple[str, int, str | None]:
         out = None
         try:
             if not dry_run:
-                out = tmp.open("w", encoding="utf-8")
-            with path.open("r", encoding="utf-8") as inp:
+                out = tmp.open("w", encoding="utf-8", newline="" if rollout else None)
+            with path.open("r", encoding="utf-8", newline="" if rollout else None) as inp:
                 while True:
+                    if rollout:
+                        total = _mask_rollout(inp, out, secrets)
+                        break
                     line = inp.readline(_MAX_JSON_LINE_CHARS)
                     if not line:
                         break
@@ -1402,13 +1455,12 @@ def redact_sqlite(
     seen_dbs: set[Path] = set()
     for target in targets:
         db_paths: list[Path] = []
-        paths = (only_paths if only_paths is not None else
-                 (p for pattern in _SQLITE_GLOBS for p in target.path.rglob(pattern)))
+        paths = only_paths if only_paths is not None else target.iter_files()
         for p in paths:
-            if (p in seen_dbs or not p.is_relative_to(target.path) or target.excluded(p)
+            if (p in seen_dbs or not any(p.match(pattern) for pattern in _SQLITE_GLOBS)
+                    or not p.is_relative_to(target.path) or target.excluded(p)
                     or ".." in p.parts or not p.resolve().is_relative_to(target.path.resolve())
-                    or p.is_symlink() or not p.is_file()
-                    or not any(p.match(pattern) for pattern in _SQLITE_GLOBS)):
+                    or p.is_symlink() or not p.is_file()):
                 continue
             seen_dbs.add(p)
             db_paths.append(p)

@@ -76,6 +76,7 @@ def test_db_only_scan_and_confirmation(history, sample_secret, capsys, monkeypat
     assert not invoke("scan")
     audit = next(cli.LOG_DIR.glob("scan-*.txt")).read_text()
     for text in (capsys.readouterr().out, audit):
+        assert "Databases\n=========" in text
         assert "Database findings: 1" in text and "action=report_only" in text
         assert "session_part.data" in text and sample_secret not in text
         assert hashlib.sha256(sample_secret.encode()).hexdigest()[:8] in text
@@ -188,3 +189,24 @@ def test_database_outcome_counts_files(history, capsys, monkeypatch):
     assert invoke("run") == 0
     assert "1 secret removed from 1 file (1 replacement)" in capsys.readouterr().out
     assert "Files changed:       1" in next(cli.LOG_DIR.glob("scan-*.txt")).read_text()
+
+
+def test_account_preserved_while_transcript_is_cleaned(history, sample_secret, monkeypatch):
+    """An OpenCode sign-in can share a detected value with the logs being cleaned."""
+    import json
+
+    db, _, _ = history
+    account = db.parent / "account.json"
+    original = json.dumps({"accounts": {"test": {"credential": {"key": sample_secret}}}}).encode()
+    account.write_bytes(original)
+    account.chmod(0o600)
+    transcript = db.parent / "session.jsonl"
+    transcript.write_text(json.dumps({"text": sample_secret}) + "\n")
+    assert not invoke("scan")
+    audit = next(cli.LOG_DIR.glob("scan-*.txt")).read_text()
+    assert "action=report_only" in audit.split("account.json\n", 1)[1].splitlines()[0]
+    assert sample_secret not in audit
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert invoke("run") == 0
+    assert account.read_bytes() == original
+    assert json.loads(transcript.read_text()) == {"text": "[REDACTED]"}

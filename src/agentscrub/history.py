@@ -123,9 +123,9 @@ def preview(targets: list[ScanTarget], known: dict[str, str], progress=None) -> 
         {
             path
             for target in targets
-            for pattern in redact._SQLITE_GLOBS
-            for path in target.path.rglob(pattern)
-            if not target.excluded(path) and not path.is_symlink() and path.is_file()
+            for path in target.iter_files()
+            if any(path.match(pattern) for pattern in redact._SQLITE_GLOBS)
+            and not target.excluded_by_name(path)
         }
     )
     result.paths = paths
@@ -163,6 +163,8 @@ def preview(targets: list[ScanTarget], known: dict[str, str], progress=None) -> 
     unique = {f["secret_hash"] for rows in result.findings.values() for f in rows}
     if paths:
         result.lines[:0] = [
+            "Databases",
+            "=========",
             f"Databases checked: {len(paths) - result.errors} ({result.cached} cached)",
             f"Database findings: {len(unique)}",
         ]

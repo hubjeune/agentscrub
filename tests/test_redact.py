@@ -818,3 +818,78 @@ class TestSqliteTableEdgeCases:
         )  # index still works
         assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         con.close()
+
+
+def test_codex_rollout_preserves_saved_byte_positions(fake_home, sample_secret, monkeypatch):
+    """Codex resumes at saved rollout byte positions, not JSON character offsets."""
+    from agentscrub import redact
+
+    path = fake_home / ".codex/sessions/2026/01/02/rollout-demo.jsonl"
+    path.parent.mkdir(parents=True)
+    record = (
+        json.dumps(
+            {"payload": {"text": "café " + sample_secret}},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+        + b"\r\n"
+    )
+    following = b'{"payload": {"text":"next turn"}}\r\n'
+    db = fake_home / ".codex/thread_history_1.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE thread_items(item_json TEXT NOT NULL)")
+    con.execute(
+        "CREATE TABLE thread_turns(rollout_byte_offset INTEGER, rollout_end_byte_offset INTEGER)"
+    )
+    con.execute("INSERT INTO thread_items VALUES (?)", (record.decode(),))
+    con.execute("INSERT INTO thread_turns VALUES (?,?)", (len(record), len(record + following)))
+    con.commit()
+    con.close()
+    target = ScanTarget(db.parent, "codex", "Codex")
+    count, _ = redact_sqlite({sample_secret}, [target], False)
+    assert count == 1
+    con = sqlite3.connect(db)
+    start, end = con.execute("SELECT * FROM thread_turns").fetchone()
+    payload = json.loads(con.execute("SELECT item_json FROM thread_items").fetchone()[0])
+    con.close()
+    assert payload["payload"]["text"] == "café [REDACTED]"
+    for limit in (redact._MAX_JSON_LINE_CHARS, len(record) // 2):
+        monkeypatch.setattr(redact, "_MAX_JSON_LINE_CHARS", limit)
+        path.write_bytes(record + following)
+        _, count, err = redact_file((str(path), frozenset({sample_secret}), False))
+        assert count == 1 and not err
+        with path.open("rb") as stream:
+            first = stream.readline()
+            assert stream.tell() == start == len(record)
+            assert json.loads(first)["payload"]["text"] == "café " + "*" * len(
+                sample_secret.encode()
+            )
+            stream.seek(start)
+            assert stream.read() == following
+            assert stream.tell() == end == len(record + following)
+
+
+def test_installed_code_and_scratch_repos_are_not_history(fake_home, sample_secret):
+    """Code installed below agent roots must stay outside both file and database passes."""
+    from agentscrub.discover import discover
+    from agentscrub.history import preview
+
+    for folder in (
+        ".config/opencode/node_modules/pkg",
+        ".local/share/zed/node",
+        ".local/share/zed/extensions/pkg",
+        ".local/share/zed/languages/tool",
+        ".gemini/brain/project/scratch/repos/app",
+    ):
+        code = fake_home / folder
+        code.mkdir(parents=True)
+        (code / "config.js").write_text('const generator = "' + sample_secret + '";')
+        (code / "index.db").touch()
+    transcript = fake_home / ".gemini/brain/project/scratch/history.jsonl"
+    transcript.write_text(json.dumps({"text": sample_secret}) + "\n")
+    targets = discover()
+    assert collect_files(targets) == [transcript]
+    assert not preview(targets, {}).paths
+    stats = {}
+    redact_sqlite({sample_secret}, targets, False, stats=stats)
+    assert stats["checked"] == stats["errors"] == 0
