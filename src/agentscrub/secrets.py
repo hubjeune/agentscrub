@@ -266,16 +266,19 @@ def collect(targets: list[ScanTarget]) -> tuple[set[str], dict[str, int]]:
     Run all three tools across all target dirs in parallel.
     Returns (all_secrets, {tool_name: count}).
     """
+    from .redact import collect_files
+
     by_tool: dict[str, dict[str, str]] = {
         "gitleaks": {}, "trufflehog": {}, "titus": {},
     }
     with concurrent.futures.ThreadPoolExecutor() as ex:
         futs = []
         for t in targets:
+            files = collect_files([t])
             futs += [
-                ("gitleaks",   ex.submit(_gitleaks,   t.path)),
-                ("trufflehog", ex.submit(_trufflehog, t.path)),
-                ("titus",      ex.submit(_titus,      t.path)),
+                ("gitleaks",   ex.submit(_run_on_files, files, _gitleaks)),
+                ("trufflehog", ex.submit(_run_on_files, files, _trufflehog)),
+                ("titus",      ex.submit(_run_on_files, files, _titus)),
             ]
         for tool, fut in futs:
             by_tool[tool].update(fut.result())

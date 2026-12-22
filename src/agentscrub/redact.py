@@ -12,8 +12,8 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
-import urllib.parse
 from collections.abc import Callable
+from contextlib import closing, contextmanager
 from multiprocessing import util as _mp_util
 from pathlib import Path
 
@@ -62,6 +62,7 @@ _MANAGED_CREDENTIAL_FILES = frozenset({
     ".gemini/trustedFolders.json",
     ".gemini/installation_id",
     ".gemini/user_id",
+    ".local/share/opencode/account.json",
     ".local/share/opencode/auth.json",
     ".local/share/opencode/mcp-auth.json",
     ".config/opencode/opencode.json",
@@ -101,6 +102,7 @@ _MANAGED_CREDENTIAL_SUFFIXES = (
     (".gemini", "oauth_creds.json"),
     (".gemini", "mcp-oauth-tokens.json"),
     (".gemini", "settings.json"),
+    ("opencode", "account.json"),
     ("opencode", "auth.json"),
     ("opencode", "mcp-auth.json"),
     (".config", "opencode", "opencode.json"),
@@ -166,10 +168,8 @@ def collect_managed_credential_files() -> list[Path]:
 def collect_files(targets: list[ScanTarget]) -> list[Path]:
     files: list[Path] = []
     for target in targets:
-        for p in target.path.rglob("*"):
-            if not p.is_file() or p.suffix in BINARY_EXTS:
-                continue
-            if target.excluded_by_dir(p):
+        for p in target.iter_files():
+            if p.suffix in BINARY_EXTS or p.name.endswith((".db-journal", ".sqlite-journal", ".vscdb-journal")):
                 continue
             if target.excluded_by_name(p) and not is_managed_credential_file(p):
                 continue
@@ -187,7 +187,43 @@ def collect_files(targets: list[ScanTarget]) -> list[Path]:
     return sorted(set(files))
 
 
+def _is_rollout(path: Path) -> bool:
+    return path.match("rollout-*.jsonl") and any(
+        parent.name in {"sessions", "archived_sessions"} and parent.parent.name == ".codex"
+        for parent in path.parents
+    )
+
+
+def _rollout_forms(secrets: set[str] | frozenset[str]) -> dict[str, str]:
+    # Detectors may return the decoded value or its literal on-disk spelling.
+    # Only complete JSON string fragments can be replaced without splitting
+    # escapes, consuming delimiters or moving a record boundary.
+    forms = {}
+    for secret in secrets:
+        if not secret:
+            continue
+        encoded = json.dumps(secret, ensure_ascii=False)[1:-1]
+        forms[encoded] = secret
+        if encoded != secret:
+            try:
+                json.loads('"' + secret + '"')
+            except json.JSONDecodeError:
+                continue
+            forms.setdefault(secret, secret)
+    return forms
+
+
 def grep_filter(secrets: set[str], files: list[Path]) -> list[Path]:
+    forms = set(_rollout_forms(secrets))
+    if forms == secrets:
+        return _grep_filter(secrets, files)
+    ordinary, rollouts = [], []
+    for fp in files:
+        (rollouts if _is_rollout(fp) else ordinary).append(fp)
+    return _grep_filter(secrets, ordinary) + _grep_filter(forms, rollouts)
+
+
+def _grep_filter(secrets: set[str], files: list[Path]) -> list[Path]:
     if not secrets or not files:
         return []
     fd, pf = tempfile.mkstemp(prefix="agentscrub_patterns_", suffix=".txt")
@@ -223,8 +259,8 @@ _LABEL_MAP: dict[str, str] = {
     "github": "GitHub Token",
     "openai-api-key": "OpenAI Key", "openai": "OpenAI Key",
     "anthropic-api-key": "Anthropic Key",
-    "generic-api-key": "API Key", "generic-secret": "Secret",
-    "generic api key": "API Key", "generic secret": "Secret",
+    "generic-api-key": "Generic API Key", "generic-secret": "Secret",
+    "generic api key": "Generic API Key", "generic secret": "Secret",
     "generic password": "Password",
     "private-key": "Private Key", "privatekey": "Private Key",
     "ssh-private-key": "SSH Key",
@@ -292,7 +328,6 @@ _HIGH_PRECISION_LABELS = frozenset({
     "GitHub PAT", "GitHub OAuth", "GitHub App", "GitHub Token",
     "OpenAI Key", "Anthropic Key",
     "AWS Key",
-    "API Key",
     "GCP Key", "Google Key", "Google OAuth", "Google OAuth Secret",
     "Slack Token", "Slack Webhook",
     "Stripe Key",
@@ -470,7 +505,13 @@ def file_findings(
     """Safe per-file finding details for reports."""
     type_map = type_map or {}
     try:
-        counts = _count_secrets_streaming(secrets, fp)
+        if _is_rollout(fp):
+            forms = _rollout_forms(secrets)
+            counts = _collections.Counter()
+            for form, hits in _count_secrets_streaming(set(forms), fp).items():
+                counts[forms[form]] += hits
+        else:
+            counts = _count_secrets_streaming(secrets, fp)
     except Exception:
         return []
 
@@ -564,7 +605,9 @@ def file_findings_worker(fp_str: str) -> tuple[str, list[dict[str, object]]]:
     """Pool worker — returns (path_str, findings)."""
     secrets = _WORKER_SECRETS or set()
     type_map = _WORKER_TYPE_MAP or {}
-    if _WORKER_PATTERNS_FILE and secrets:
+    if _WORKER_PATTERNS_FILE and secrets and (
+        not _is_rollout(Path(fp_str)) or _rollout_forms(secrets).keys() == secrets
+    ):
         return fp_str, _file_findings_grep(secrets, type_map, Path(fp_str), _WORKER_PATTERNS_FILE)
     return fp_str, file_findings(secrets, Path(fp_str), type_map)
 
@@ -1027,6 +1070,59 @@ def _redact_oversized_line(first: str, inp, out, secrets: frozenset[str]) -> int
         piece = piece_next
 
 
+def _mask_rollout(inp, out, secrets: frozenset[str]) -> int:
+    """Keep Codex's saved line positions valid, including across chunk boundaries."""
+    # Codex seeks into the original UTF-8 rollout. Even reserializing an
+    # unrelated field or normalizing CRLF can move the next record.
+    tokens = sorted(_rollout_forms(secrets), key=len, reverse=True)
+    if not tokens:
+        return 0
+    # Consume JSON escapes as units so a quote in a message cannot end the
+    # string. Match literal values without changing keys or punctuation.
+    pattern = re.compile(
+        "(" + "|".join(map(re.escape, tokens)) + r')|\\u[0-9a-fA-F]{4}|\\[^\r\n]|["{}\[\],:\r\n]'
+    )
+    keep = max(6, len(tokens[0]))
+    containers = []
+    quoted = key = False
+    pending = ""
+    count = 0
+    while True:
+        piece = inp.read(_MAX_JSON_LINE_CHARS)
+        text = pending + piece
+        limit = max(0, len(text) - keep) if piece else len(text)
+        start = 0
+        for match in pattern.finditer(text):
+            if match.start() >= limit:
+                break
+            mark = match.group()
+            if mark in ("\r", "\n"):
+                # A truncated JSONL record cannot determine the next line's state.
+                containers.clear()
+                quoted = key = False
+            elif match[1] and quoted and not key:
+                if out:
+                    out.write(text[start:match.start()])
+                    out.write("*" * len(mark.encode()))
+                start = match.end()
+                count += 1
+            elif mark == '"':
+                quoted = not quoted
+            elif not quoted:
+                if mark in "[{":
+                    containers.append(mark)
+                elif mark in "]}" and containers:
+                    containers.pop()
+                key = mark in "{," and containers[-1:] == ["{"]
+            # Never split an escape or a matched token at the block edge.
+            limit = max(limit, match.end())
+        if out:
+            out.write(text[start:limit])
+        pending = text[limit:]
+        if not piece:
+            return count
+
+
 def redact_file(args: tuple) -> tuple[str, int, str | None]:
     """Worker — must be top-level for multiprocessing.Pool pickling.
 
@@ -1036,6 +1132,7 @@ def redact_file(args: tuple) -> tuple[str, int, str | None]:
     """
     path_str, secrets, dry_run = args
     path = Path(path_str)
+    rollout = _is_rollout(path)
     suffix = path.suffix or ".tmp"
     tmp = path.with_suffix(suffix + ".agentscrub_tmp")
     try:
@@ -1044,9 +1141,12 @@ def redact_file(args: tuple) -> tuple[str, int, str | None]:
         out = None
         try:
             if not dry_run:
-                out = tmp.open("w", encoding="utf-8")
-            with path.open("r", encoding="utf-8") as inp:
+                out = tmp.open("w", encoding="utf-8", newline="" if rollout else None)
+            with path.open("r", encoding="utf-8", newline="" if rollout else None) as inp:
                 while True:
+                    if rollout:
+                        total = _mask_rollout(inp, out, secrets)
+                        break
                     line = inp.readline(_MAX_JSON_LINE_CHARS)
                     if not line:
                         break
@@ -1099,6 +1199,18 @@ def redact_file_worker(path_str: str) -> tuple[str, int, str | None]:
     return redact_file((path_str, _REDACT_WORKER_SECRETS, False))
 
 
+def _sqlite_candidate(path: Path) -> bool:
+    if not any(path.match(pattern) for pattern in _SQLITE_GLOBS):
+        return False
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(16)
+    except OSError:
+        # Let the normal database path report an unreadable candidate.
+        return True
+    return not header or header == b"SQLite format 3\0"
+
+
 def _sqlite_ident(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
@@ -1114,17 +1226,34 @@ def _sqlite_unique_columns(con: sqlite3.Connection, table: str) -> set[str]:
     return cols
 
 
-def _open_sqlite(db_path: Path, read_only: bool) -> sqlite3.Connection:
-    """Open a DB; read-only when possible so a scan never touches WAL/SHM."""
-    if read_only:
-        try:
-            uri = "file:" + urllib.parse.quote(str(db_path)) + "?mode=ro"
-            con = sqlite3.connect(uri, uri=True)
-            con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-            return con
-        except sqlite3.Error:
-            pass   # e.g. WAL DB without a -shm: fall back to a normal open
-    return sqlite3.connect(str(db_path))
+_BUSY_MS = 5000
+_AUTH_NOTE = "credential: action=report_only (live sign-in preserved)"
+
+
+@contextmanager
+def _open_sqlite(db_path: Path, read_only: bool):
+    from .cache import db_state
+
+    if not read_only:
+        with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=rw", uri=True)) as con:
+            yield con
+        return
+
+    # Even mode=ro may initialize or update shared memory. Rebuild that index
+    # only in a private directory, rejecting a moving DB/WAL pair.
+    with tempfile.TemporaryDirectory(prefix="agentscrub_db_") as td:
+        state = db_state(db_path)
+        if not state or Path(f"{db_path}-journal").exists():
+            raise sqlite3.OperationalError("database not quiescent")
+        copy = Path(td) / "snapshot.db"
+        shutil.copyfile(db_path, copy)
+        wal = Path(f"{db_path}-wal")
+        if wal.exists():
+            shutil.copyfile(wal, f"{copy}-wal")
+        if db_state(db_path) != state:
+            raise sqlite3.OperationalError("database changed during snapshot")
+        with closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)) as con:
+            yield con
 
 
 # Values at least this long are remembered by hash once found clean. Apps that
@@ -1142,6 +1271,26 @@ _FTS_SHADOW_SUFFIXES = (
 )
 
 
+def _tables(con: sqlite3.Connection):
+    tables = con.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
+    shadow = {
+        f"{name}{suffix}" for name, sql in tables
+        if sql and sql.upper().startswith("CREATE VIRTUAL TABLE") and " USING FTS" in sql.upper()
+        for suffix in _FTS_SHADOW_SUFFIXES
+    }
+    return [(name, sql) for name, sql in tables
+            if not name.startswith(("_sqlx", "sqlite_")) and name not in shadow]
+
+
+def _columns(con: sqlite3.Connection, tname: str):
+    if tname.casefold() == "credential":
+        return [], []
+    cols = con.execute(f"PRAGMA table_info({_sqlite_ident(tname)})").fetchall()
+    protected = {r[1] for r in cols if r[5]} | _sqlite_unique_columns(con, tname)
+    return cols, [r[1] for r in cols if r[1] not in protected and
+                  (not r[2] or any(t in r[2].upper() for t in ("TEXT", "CHAR", "CLOB")))]
+
+
 def _redact_table(
     con: sqlite3.Connection,
     tname: str,
@@ -1152,12 +1301,7 @@ def _redact_table(
 ) -> int:
     """Redact (or count) secrets in one table's text columns. Returns replacements."""
     table_sql = _sqlite_ident(tname)
-    cols = con.execute(f"PRAGMA table_info({table_sql})").fetchall()
-    protected_cols = {r[1] for r in cols if r[5]} | _sqlite_unique_columns(con, tname)
-    text_cols = [
-        r[1] for r in cols
-        if ("text" in r[2].lower() or r[2] == "") and r[1] not in protected_cols
-    ]
+    cols, text_cols = _columns(con, tname)
     if not text_cols:
         return 0
     col_list = ", ".join(_sqlite_ident(c) for c in text_cols)
@@ -1230,39 +1374,121 @@ def _redact_table(
     return count
 
 
-def _redact_one_db(db_path: Path, secrets: set[str], dry_run: bool) -> tuple[int, list[str]]:
-    """Redact (or, if dry_run, count) secrets in one DB.
+def _can_compact(con: sqlite3.Connection) -> bool:
+    # VACUUM may renumber implicit rowids. Trust declared keys unless a
+    # trigger or virtual table could also address the table by rowid.
+    dependencies = [
+        sql for (sql,) in con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "OR (type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%')"
+        ) if sql
+    ]
+    for name, sql in _tables(con):
+        definition = (sql or "").upper()
+        if "WITHOUT ROWID" in definition or definition.startswith("CREATE VIRTUAL TABLE"):
+            continue
+        table = _sqlite_ident(name)
+        cols = con.execute(f"PRAGMA table_info({table})").fetchall()
+        keys = [col for col in cols if col[5]]
+        if len(keys) == 1 and keys[0][2].upper() == "INTEGER":
+            continue
+        if keys:
+            # Include quoted identifiers and FTS content='table' arguments.
+            # Ambiguous mentions conservatively retain the sparse-rowid guard.
+            spellings = {name, *(name.replace(q, q * 2) for q in ("'", '"', "`"))}
+            reference = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, spellings)) + r")(?!\w)", re.I)
+            if not any(reference.search(sql) for sql in dependencies):
+                continue
+        if any(col[1].casefold() == "rowid" for col in cols):
+            return False
+        first, last, size = con.execute(
+            f"SELECT min(rowid), max(rowid), count(*) FROM {table}"
+        ).fetchone()
+        if size and (first != 1 or last != size):
+            return False
+    return True
 
-    Returns (replacements, notes). A table that cannot be processed is reported
-    in `notes` and skipped; it no longer aborts the whole database, and the
-    other tables are still cleaned. The connection is always closed; a failure
-    that escapes leaves the database untouched (nothing is committed).
-    """
-    con = _open_sqlite(db_path, read_only=dry_run)
+
+def _cleanup(con: sqlite3.Connection) -> list[str]:
+    notes = []
     try:
-        if not secrets:
-            return 0, []
-        clean_seen: set[bytes] = set()   # digests of long values already checked clean
-        tables = con.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
-        fts_virtual = {
-            n for n, sql in tables
-            if sql and sql.upper().startswith("CREATE VIRTUAL TABLE") and " USING FTS" in sql.upper()
-        }
-        shadow = {f"{v}{suf}" for v in fts_virtual for suf in _FTS_SHADOW_SUFFIXES}
+        if _can_compact(con):
+            con.execute("VACUUM")
+        else:
+            notes.append("edits committed; cleanup incomplete (preserving rowids)")
+    except sqlite3.Error:
+        notes.append("edits committed; cleanup incomplete (VACUUM failed)")
+    try:
+        # VACUUM itself can repopulate the WAL. SQLite returns busy as data.
+        busy, pages, _ = con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy or pages > 0:
+            notes.append("edits committed; cleanup incomplete (checkpoint busy)")
+    except sqlite3.Error:
+        notes.append("edits committed; cleanup incomplete (checkpoint failed)")
+    return notes
+
+
+def _redact_one_db(db_path: Path, secrets: set[str], dry_run: bool,
+                   expected_state: str | None = None) -> tuple[int, list[str]]:
+    from .cache import db_state
+
+    with _open_sqlite(db_path, read_only=dry_run) as con:
+        if not dry_run:
+            con.execute(f"PRAGMA busy_timeout={_BUSY_MS}")
+            if not con.execute("PRAGMA secure_delete=ON").fetchone()[0]:
+                raise sqlite3.OperationalError("secure deletion unavailable")
+            con.execute("BEGIN IMMEDIATE")
+            if expected_state:
+                # BEGIN can create an empty WAL and initialize the transient
+                # shared-memory index. Only the DB and WAL carry committed data.
+                current = db_state(db_path)
+                main, wal, _ = expected_state.split("|")
+                now, journal, _ = (current or "||").split("|")
+                new_empty = wal == "-" and journal.endswith(":0")
+                if main != now or (wal != journal and not new_empty):
+                    raise sqlite3.OperationalError("database changed after backup")
+
+            def guard(action, table, column, database, trigger):
+                # A transcript trigger must not indirectly rewrite live sign-ins.
+                if action in (sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE, sqlite3.SQLITE_READ) and (table or "").casefold() == "credential":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            con.set_authorizer(guard)
+        clean_seen: set[bytes] = set()
         db_count = 0
         notes: list[str] = []
-        for tname, create_sql in tables:
-            if tname.startswith("_sqlx") or tname in shadow:
+        for tname, create_sql in _tables(con):
+            if tname.casefold() == "credential":
+                notes.append(_AUTH_NOTE)
                 continue
             try:
-                db_count += _redact_table(con, tname, create_sql, secrets, dry_run, clean_seen)
+                con.execute("SAVEPOINT scrub_table")
+                count = _redact_table(con, tname, create_sql, secrets, dry_run, clean_seen)
+                con.execute("RELEASE scrub_table")
+                db_count += count
             except Exception as e:
-                notes.append(f"table {tname} skipped: {e}")
+                con.execute("ROLLBACK TO scrub_table")
+                con.execute("RELEASE scrub_table")
+                reason = str(e)
+                for secret in secrets:
+                    reason = reason.replace(secret, REDACTED)
+                notes.append(f"table {tname} skipped: {reason}")
         if not dry_run and db_count:
             con.commit()
+            con.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+            notes.extend(_cleanup(con))
+            if expected_state:
+                try:
+                    remaining = sum(
+                        _redact_table(con, name, sql, secrets, True, set())
+                        for name, sql in _tables(con) if name.casefold() != "credential"
+                    )
+                    if remaining:
+                        notes.append("edits committed; cleanup incomplete (matches remain)")
+                except sqlite3.Error:
+                    notes.append("edits committed; cleanup incomplete (verification failed)")
         return db_count, notes
-    finally:
-        con.close()
 
 
 def redact_sqlite(
@@ -1273,6 +1499,7 @@ def redact_sqlite(
     use_cache: bool = True,
     stats: dict[str, int] | None = None,
     progress: Callable[[Path, int, int], None] | None = None,
+    expected_states: dict[Path, str] | None = None,
 ) -> tuple[int, list[tuple[Path, int, str | None]]]:
     """Redact text columns in all SQLite DBs. Returns (total, [(path, count, error)]).
 
@@ -1295,19 +1522,19 @@ def redact_sqlite(
         stats.update(checked=0, unchanged=0, errors=0)
 
     results: list[tuple[Path, int, str | None]] = []
+    seen_dbs: set[Path] = set()
     for target in targets:
-        seen_dbs: set[Path] = set()
         db_paths: list[Path] = []
-        for pattern in _SQLITE_GLOBS:
-            for p in target.path.rglob(pattern):
-                if p in seen_dbs:
-                    continue
-                seen_dbs.add(p)
-                db_paths.append(p)
-        candidates = [
-            d for d in sorted(db_paths)
-            if not target.excluded(d) and (only_paths is None or d in only_paths)
-        ]
+        paths = only_paths if only_paths is not None else target.iter_files()
+        for p in paths:
+            if (p in seen_dbs or not p.is_relative_to(target.path) or target.excluded(p)
+                    or ".." in p.parts or p.is_symlink() or not p.is_file()
+                    or (only_paths is not None and not p.resolve().is_relative_to(target.path.resolve()))
+                    or not _sqlite_candidate(p)):
+                continue
+            seen_dbs.add(p)
+            db_paths.append(p)
+        candidates = sorted(db_paths)
         for n, db_path in enumerate(candidates, 1):
             state_before = _cache.db_state(db_path) if use_cache else None
             todo = _cache.db_unchecked_secrets(db_path, secrets) if use_cache else secrets
@@ -1318,15 +1545,18 @@ def redact_sqlite(
             if progress is not None:
                 progress(db_path, n, len(candidates))
             try:
-                db_count, notes = _redact_one_db(db_path, todo, dry_run)
-            except Exception as e:
-                results.append((db_path, -1, str(e)))  # negative = error
+                if expected_states is None:
+                    db_count, notes = _redact_one_db(db_path, todo, dry_run)
+                else:
+                    db_count, notes = _redact_one_db(db_path, todo, dry_run, expected_states[db_path])
+            except Exception:
+                results.append((db_path, -1, "database unavailable or changed; retry with the agent closed"))  # negative = error
                 if stats is not None:
                     stats["errors"] += 1
                 continue
             if stats is not None:
                 stats["checked"] += 1
-                if notes:
+                if any(note != _AUTH_NOTE for note in notes):
                     stats["errors"] += 1
             if db_count or notes:
                 results.append((db_path, db_count, "; ".join(notes) or None))

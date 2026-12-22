@@ -91,6 +91,16 @@ JSON state files are scrubbed in place; SQLite databases (`.sqlite`, `.db`,
 `.vscdb`) are scrubbed via SQL UPDATE on text columns containing detected
 secrets.
 
+Automatic discovery skips installed code under `node_modules`, `languages`,
+`extensions`, `node` and `scratch/repos`. An explicitly supplied custom
+`--also` directory retains its own scope. Generic `API Key` and `Secret`
+findings are report-only, so fewer matches qualify for automatic redaction.
+
+For Codex session and archived-session `rollout-*.jsonl` files, redaction masks
+literal tokens in string values with one `*` per UTF-8 byte. It preserves line
+endings and formatting because Codex resumes reading at saved file positions.
+SQLite item JSON is read independently; the scrubber does not adjust offsets.
+
 | Tool | Where session/log data lives | Notes |
 |---|---|---|
 | Claude Code | `~/.claude/` | JSONL sessions, file-history snapshots, project trees |
@@ -124,7 +134,7 @@ matched patterns are reported, so you can review them by hand if needed.
 | Cursor | `~/.cursor/mcp.json` |
 | Windsurf | `~/.codeium/windsurf/mcp_config.json`, `~/.codeium/mcp_config.json`, `~/.config/Codeium/Windsurf/mcp_config.json`, `~/.windsurf/mcp.json`, `~/.windsurf/mcp_config.json` |
 | Gemini CLI | `~/.gemini/oauth_creds.json`, `~/.gemini/mcp-oauth-tokens.json`, `~/.gemini/settings.json`, `~/.gemini/google_accounts.json`, `~/.gemini/trustedFolders.json`, `~/.gemini/installation_id`, `~/.gemini/user_id`, `~/.gemini/antigravity/mcp_config.json` |
-| OpenCode | `~/.local/share/opencode/auth.json`, `~/.local/share/opencode/mcp-auth.json`, `~/.config/opencode/opencode.{json,jsonc}`, `~/.config/opencode/tui.{json,jsonc}` |
+| OpenCode | `~/.local/share/opencode/account.json`, `~/.local/share/opencode/auth.json`, `~/.local/share/opencode/mcp-auth.json`, `~/.config/opencode/opencode.{json,jsonc}`, `~/.config/opencode/tui.{json,jsonc}` |
 | Crush | `~/.local/share/crush/mcp.json`, `~/.local/share/crush/crush.json`, `~/.config/crush/crush.json` |
 | Aider | `~/.aider.conf.yml` |
 | Continue | `~/.continue/config.yaml`, `~/.continue/config.json`, `~/.continue/config.ts`, `~/.continue/.env` |
@@ -156,7 +166,9 @@ Three open-source scanners run locally, in parallel; agentscrub merges and dedup
 | **[TruffleHog](https://github.com/trufflesecurity/trufflehog)** | Postgres URIs, GCP/AWS keys, Dockerhub, OAuth, Stripe, Groq, and dozens more |
 | **[Titus](https://github.com/praetorian-inc/titus)** (NoseyParker successor) | Username/password pairs, connection URIs, PostHog, LinkedIn, hundreds of generic rules |
 
-JSON lines are parsed and secrets are replaced inside string values only, preserving file structure even when secrets contain `"` or `{}` characters. SQLite databases are updated via SQL on text columns containing detected secrets.
+JSON lines are parsed and secrets are replaced inside string values only, preserving file structure even when secrets contain `"` or `{}` characters. SQLite scans use private temporary copies of each database and its write-ahead log. The detectors check eligible text independently of file findings. Primary keys, unique columns and the `credential` table are not detector inputs or rewrite targets. Generic API-key rules alone are report-only. The preview and audit include a `Databases` section with counts and proof hashes before confirmation.
+
+Close the agents before a run or rollback. A changing or unreadable database can stop the run. Allow scratch space for the database, its log and compaction. Encrypted partial backups store each database as one SQLite image including committed WAL changes; rollback clears stale sidecars and SQLite rebuilds them as needed. Changed databases use secure deletion, guarded compaction and a final truncating checkpoint. Compaction may renumber implicit row IDs on tables with explicit primary keys. The scrubber skips compaction for sparse implicit row IDs on keyless tables or when a trigger or virtual table may rely on those IDs. If cleanup is incomplete, committed edits remain and the command reports a warning and exits nonzero. This is not a guarantee of physical erasure, especially on snapshots, backups or flash storage.
 
 ## Install
 

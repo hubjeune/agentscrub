@@ -1,9 +1,13 @@
 """Auto-discover AI coding assistant log directories on this machine."""
 from __future__ import annotations
 
+import os
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from glob import glob
 from pathlib import Path
+
+_CODE_DIRS = frozenset({"node_modules", "languages", "extensions", "node"})
 
 
 @dataclass(frozen=True)
@@ -16,7 +20,28 @@ class ScanTarget:
     exclude_suffixes: frozenset[str] = field(default_factory=frozenset)
 
     def excluded_by_dir(self, p: Path) -> bool:
-        return any(part in self.exclude_dirs for part in p.parts)
+        # Only descendants count: a target itself may live under e.g. /tmp.
+        if not p.is_relative_to(self.path):
+            return False
+        parts = p.relative_to(self.path).parts
+        if any(part in self.exclude_dirs for part in parts):
+            return True
+        if self.tool == "custom":
+            return False
+        names = [part.casefold() for part in parts]
+        return any(name in _CODE_DIRS for name in names) or any(
+            pair == ("scratch", "repos") for pair in zip(names, names[1:], strict=False)
+        )
+
+    def iter_files(self) -> Iterator[Path]:
+        """Prune installed code before either detector pass descends into it."""
+        for root, dirs, files in os.walk(self.path):
+            parent = Path(root)
+            dirs[:] = [d for d in dirs if not self.excluded_by_dir(parent / d)]
+            for name in files:
+                path = parent / name
+                if not path.is_symlink() and path.is_file():
+                    yield path
 
     def excluded_by_name(self, p: Path) -> bool:
         if p.name in self.exclude_files:
@@ -213,7 +238,7 @@ _REGISTRY: list[dict] = [
         tool="opencode",
         display="OpenCode",
         dirs=["~/.local/share/opencode"],
-        exclude_files={"auth.json", "mcp-auth.json"},
+        exclude_files={"auth.json", "mcp-auth.json", "account.json"},
     ),
     dict(
         tool="opencode-config",

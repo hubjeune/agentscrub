@@ -91,7 +91,7 @@ def _bars(
     if RICH:
         _CON.print(f"  [dim]{'':{w}} {count_label:>5} {'':{bar_width}} Share[/dim]")
     else:
-        print(f"  {'':w} {count_label:>5} {'':bar_width} of top", flush=True)
+        print(f"  {'':{w}} {count_label:>5} {'':{bar_width}} of top", flush=True)
 
     for name, n in display:
         filled = round(n / max_n * bar_width) if max_n else 0
@@ -415,7 +415,7 @@ def _write_scan_report(
             fh.write("Files changed:      0 (read-only scan)\n")
             fh.write("\nRun next\n")
             fh.write("========\n")
-            fh.write(f"agentscrub run        redact {flagged_redactable_count:,} files after confirmation\n")
+            fh.write(f"agentscrub run        redact {_pl(flagged_redactable_count, 'file')} after confirmation\n")
             fh.write("agentscrub run --yes  redact immediately, no prompt\n")
         else:
             fh.write("Files changed:      not yet: this audit is written before redaction starts;\n")
@@ -1126,10 +1126,6 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
     _plan = plan_scan(_phase1_scanned_files)
     _needs_scan, _n_cached = _plan.needs_scan, _plan.n_skipped
     _n_resumed = len(_plan.offsets)   # grown logs: only the appended tail is scanned
-    if not _needs_scan:
-        n_total = len(_phase1_scanned_files)
-        p(f"\n[bold green]Nothing new: all {n_total:,} files are unchanged since the last check.[/bold green]\n")
-        return
     _needs_scan_set = set(_needs_scan)
     # Targets whose files are all cached can skip the expensive detector calls.
     _cached_targets: set = {
@@ -1256,7 +1252,24 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         print(f"  {'total unique':<12} {len(all_secrets):,}", flush=True)
         print(f"  {time.perf_counter()-t1:.1f}s", flush=True)
 
-    if not all_secrets:
+    from .history import preview
+    from .redact import _AUTH_NOTE
+    def _db_progress(path, index, total):
+        p(f"  [dim]checking database ({index}/{total}) {_escape_markup(path.name)}[/dim]")
+
+    if RICH:
+        _CON.print()
+    db_start = time.perf_counter()
+    databases = preview(targets, _all_typed, progress=_db_progress)
+    if databases.paths:
+        p(f"  [dim]{_pl(len(databases.paths), 'database')} checked in {time.perf_counter()-db_start:.0f}s[/dim]")
+    for line in databases.lines:
+        p(_escape_markup(line))
+    if not _needs_scan and databases.cached == len(databases.paths):
+        n_total = len(_phase1_scanned_files) + databases.cached
+        p(f"\n[bold green]Nothing new: all {n_total:,} files are unchanged since the last check.[/bold green]\n")
+        return
+    if not all_secrets and not databases.findings and not databases.errors:
         mark_clean(_needs_scan, _plan)
         p("\n[bold green]Clean — no credential patterns found.[/bold green]\n")
         return
@@ -1321,7 +1334,9 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
     elapsed2 = time.perf_counter() - t2
     preserved = [fp for fp in flagged_all if is_managed_credential_file(fp)]
     flagged = [fp for fp in flagged_all if not is_managed_credential_file(fp)]
+    flagged.extend(databases.findings)
     redactable_files = [fp for fp in scanned_files if not is_managed_credential_file(fp)]
+    redactable_files.extend(databases.paths)
     # ── per-target breakdown ──────────────────────────────────────────────────
     files_per_target   = {t: 0 for t in targets}
     flagged_per_target = {t: 0 for t in targets}
@@ -1356,7 +1371,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
 
     findings_by_file: dict[Path, list[dict[str, object]]] = {}
     full_report_path: Path | None = None
-    if flagged or preserved:
+    if flagged or preserved or databases.errors:
         from .redact import _init_findings_worker, file_findings_worker
 
         # Sort largest-first so the longest-running files start at t=0 and the
@@ -1365,7 +1380,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         # worker grinds through a 6+ MB session JSONL while 14 others idle.
         # chunksize=1 also matters: with chunksize=8, a worker grabs 8 files
         # at once and other workers can't steal a giant file from its batch.
-        report_files = [*flagged, *preserved]
+        report_files = [fp for fp in [*flagged, *preserved] if fp not in databases.findings]
         def _size(fp: Path) -> int:
             try:
                 return fp.stat().st_size
@@ -1375,7 +1390,9 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         report_paths = [str(fp) for fp in report_files]
 
         def _build_findings_parallel(progress_cb=None) -> dict[Path, list]:
-            out: dict[Path, list] = {}
+            out: dict[Path, list] = dict(databases.findings)
+            if not report_paths:
+                return out
             with Pool(
                 WORKERS,
                 initializer=_init_findings_worker,
@@ -1432,7 +1449,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         # result cannot change until the file does. Recording them as
         # processed stops every later run from re-scanning them with all
         # three detectors (they were the bulk of the "still to scan" set).
-        mark_clean(flagged_lowconf_only, _plan)
+        mark_clean([fp for fp in flagged_lowconf_only if fp not in databases.findings], _plan)
 
         summary = _redaction_summary(targets, flagged_redactable, findings_by_file)
         full_report_path = _write_scan_report(
@@ -1450,13 +1467,16 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
                 for t in targets
             ],
             total_scanned_files=len(redactable_files),
-            unique_patterns=len(all_secrets),
+            unique_patterns=len(all_secrets.union(f["_secret"] for rows in databases.findings.values() for f in rows)),
             flagged_redactable_count=len(flagged_redactable),
             redactable_files=set(flagged_redactable),
             secrets_to_redact=summary["secrets"],
-            files_unchanged=_n_cached,
+            files_unchanged=_n_cached + databases.cached,
             mode="scan" if dry_run else "run",
         )
+
+        if databases.lines:
+            _append_to_report(full_report_path, databases.lines)
 
         # Per-target breakdown, from the same summary the audit uses:
         # Files and Secrets lead; Occurrences (every place a secret appears,
@@ -1561,6 +1581,10 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         flagged_redactable, flagged_lowconf_only = [], []
         actionable_redactable_secrets = set()
         total_hits_redactable = 0
+
+    if databases.errors:
+        p("[red]Incomplete database scan; no files modified.[/red]")
+        return 1
 
     if not flagged:
         if preserved:
@@ -1762,60 +1786,18 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
     rotate_logs()
     p("\n[bold cyan]Backup[/bold cyan]")
 
-    db_stats: dict[str, int] = {}
+    from .cache import db_state
+    backup_files = list(flagged_redactable)
+    db_paths = set(flagged_redactable).intersection(databases.states)
+    flagged_redactable = [fp for fp in flagged_redactable if fp not in db_paths]
+    text_secrets = _redaction_summary(targets, flagged_redactable, findings_by_file)["secret_values"]
 
-    def _db_label(path: Path, n: int, total: int) -> str:
-        try:
-            gb = path.stat().st_size / 1e9
-        except OSError:
-            gb = 0.0
-        return f"({n}/{total}) {path.name}  {gb:.1f} GB"
-
-    # Reading every database can take minutes and used to print nothing.
-    t_db = time.perf_counter()
-    if RICH:
-        with Progress(
-            TextColumn("  "),
-            SpinnerColumn(style="yellow"),
-            TextColumn("[dim]checking databases {task.description}[/dim]"),
-            TimeElapsedColumn(),
-            console=_CON,
-            transient=True,
-        ) as _db_prog:
-            _db_task = _db_prog.add_task("", total=None)
-            _sqlite_preview_total, sqlite_preview_results = redact_sqlite(
-                redactable_secrets, targets, dry_run=True, stats=db_stats,
-                progress=lambda path, n, total: _db_prog.update(
-                    _db_task, description=_db_label(path, n, total)
-                ),
-            )
-    else:
-        def _plain_db_progress(path: Path, n: int, total: int) -> None:
-            try:
-                big = path.stat().st_size > 100_000_000
-            except OSError:
-                big = False
-            if big:
-                print(f"  checking database {_db_label(path, n, total)} ...", flush=True)
-
-        _sqlite_preview_total, sqlite_preview_results = redact_sqlite(
-            redactable_secrets, targets, dry_run=True, stats=db_stats,
-            progress=_plain_db_progress,
-        )
-    _n_db = db_stats.get("checked", 0) + db_stats.get("unchanged", 0)
-    if _n_db:
-        p(f"  [dim]{_pl(_n_db, 'database')} checked in {time.perf_counter() - t_db:.0f}s[/dim]")
-    sqlite_backup_files: list[Path] = []
-    for db_path, count, _err in sqlite_preview_results:
-        if count <= 0:
-            continue
-        sqlite_backup_files.append(db_path)
-        for sidecar in (Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
-            if sidecar.is_file():
-                sqlite_backup_files.append(sidecar)
-    backup_files = [*flagged_redactable, *sqlite_backup_files]
+    def _check_states():
+        if any(db_state(db) != databases.states[db] for db in db_paths):
+            raise RuntimeError("Database changed since preview; close the agent and retry")
 
     try:
+        _check_states()
         if RICH:
             with Progress(
                 TextColumn("  "),
@@ -1830,6 +1812,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         else:
             print(f"  encrypting backup of {_pl(len(backup_files), 'file')} ...", flush=True)
             backups = backup(targets, max_keep=max_backups, files=backup_files)
+        _check_states()
     except Exception as e:
         p(f"  [red]Backup failed; no files were modified:[/red] {e}")
         _append_to_report(full_report_path, [
@@ -1843,7 +1826,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
     # Only rewrite files containing high-precision tokens; loose-rule matches
     # ride along in the audit report but stay untouched.
     t_backup_done = time.perf_counter()
-    p(f"\n[bold cyan]Phase 3[/bold cyan]  [bold]Redacting {_pl(len(actionable_redactable_secrets), 'secret')} "
+    p(f"\n[bold cyan]Phase 3[/bold cyan]  [bold]Redacting {_pl(len(text_secrets), 'secret')} "
       f"in {_pl(len(flagged_redactable), 'file')}[/bold]  "
       f"[dim]({WORKERS} workers)[/dim]")
     t3 = time.perf_counter()
@@ -1858,7 +1841,9 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
             except ValueError: pass
         return s
 
-    if RICH:
+    if not redact_paths:
+        p("  [dim]no text files to rewrite[/dim]")
+    elif RICH:
         with Progress(
             TextColumn("  [progress.description]{task.description}"),
             BarColumn(),
@@ -1868,7 +1853,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         ) as prog:
             task = prog.add_task("redacting", total=len(flagged_redactable))
             with Pool(WORKERS, initializer=_init_redact_worker,
-                       initargs=(actionable_redactable_secrets,)) as pool:
+                       initargs=(text_secrets,)) as pool:
                 for path_str, count, err in pool.imap_unordered(
                     redact_file_worker, redact_paths
                 ):
@@ -1885,7 +1870,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
                             f"{_label(path_str)}  [dim]→[/dim]  {count:,} replaced")
     else:
         with Pool(WORKERS, initializer=_init_redact_worker,
-                   initargs=(actionable_redactable_secrets,)) as pool:
+                   initargs=(text_secrets,)) as pool:
             for path_str, count, err in pool.imap_unordered(
                 redact_file_worker, redact_paths
             ):
@@ -1904,7 +1889,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
 
     # Verify the files we just rewrote. If anything remains, call it a failed
     # cleanup plainly; the final scan result matters more than write counts.
-    still_exposed = grep_filter(actionable_redactable_secrets, flagged_redactable)
+    still_exposed = grep_filter(text_secrets, flagged_redactable)
     if still_exposed:
         p(
             f"  [red]WARN[/red]  {len(still_exposed):,} redacted file(s) still contain "
@@ -1919,20 +1904,21 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
     # Cursor's state.vscdb). Users don't think 'SQLite' — they think 'history'.
     t_files_done = time.perf_counter()
     p("\n[bold cyan]Phase 4[/bold cyan]  [bold]Cleaning database history[/bold]")
-    # Only the databases the preview found secrets in (or failed on) need a live pass.
-    sqlite_total, sqlite_results = redact_sqlite(
-        redactable_secrets, targets, dry_run=False,
-        only_paths={db for db, cnt, _e in sqlite_preview_results if cnt != 0},
-    )
-    if not sqlite_results:
-        n_seen = db_stats.get("checked", 0) + db_stats.get("unchanged", 0)
-        if not n_seen:
-            p("  [dim]no databases found[/dim]")
-        else:
-            unchanged = db_stats.get("unchanged", 0)
-            p(f"  [dim]{n_seen:,} database(s) examined: no secrets found"
-              + (f" ({unchanged:,} unchanged since the last check)" if unchanged else "")
-              + "[/dim]")
+    sqlite_total = 0
+    sqlite_results = []
+    for db in sorted(db_paths):
+        values = {f["_secret"] for f in databases.findings[db] if is_redactable_finding(f)}
+        count, rows = redact_sqlite(
+            values, targets, dry_run=False, only_paths={db},
+            expected_states=databases.states, use_cache=False,
+        )
+        sqlite_total += count
+        sqlite_results.extend(rows)
+    if not db_paths:
+        p(f"  [dim]{len(databases.paths)} database(s) checked; no database edits planned[/dim]")
+    completed_dbs = set()
+    for missing_db in db_paths.difference(db for db, _, _ in sqlite_results):
+        sqlite_results.append((missing_db, -1, "database changed or missing"))
     sqlite_errors = 0
     sqlite_notes = 0
     for db_path, count, err in sqlite_results:
@@ -1948,14 +1934,23 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
             except ValueError:
                 continue
         prefix = f"[dim]{owning} ·[/dim] " if owning else ""
+        if err:
+            err = "; ".join(note for note in err.split("; ") if note != _AUTH_NOTE)
+            if "skipped:" in err:
+                err = "table skipped; cleanup incomplete"
+        if not count and not err:
+            err = "no planned edits applied"
+        if err:
+            _append_to_report(full_report_path, [f"{label}: {err}"])
         if count < 0:
             sqlite_errors += 1
             p(f"  [red]WARN[/red]  {prefix}{label}: {err or 'error'}")
         else:
             if count:
                 p(f"  [bold green] OK [/bold green]  {prefix}{label}  [dim]→[/dim]  {count:,} replaced")
+            if count and not err:
+                completed_dbs.add(db_path)
             if err:
-                # Cleaned except for tables that could not be processed.
                 sqlite_notes += 1
                 p(f"  [yellow]NOTE[/yellow]  {prefix}{label}: {err}")
 
@@ -1970,18 +1965,20 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
     # re-checked clean; replacements are what was actually made, not the plan.
     _bad = {str(x) for x in errors} | {str(x) for x in still_exposed}
     n_removed = _secrets_removed(
-        [fp for fp in flagged_redactable if str(fp) not in _bad], findings_by_file
+        [fp for fp in flagged_redactable if str(fp) not in _bad] + list(completed_dbs), findings_by_file
     )
     n_planned = len(actionable_redactable_secrets)
     _of = f"  [dim](of {n_planned:,} found)[/dim]" if n_removed < n_planned else ""
     n_db_changed = sum(1 for _d, c, _e in sqlite_results if c > 0)
+    files_changed = total_redacted_files + n_db_changed
+    replacements = _pl(total_redactions + sqlite_total, "replacement")
     _append_to_report(full_report_path, [
         "Outcome", "=======",
-        f"Files changed:       {total_redacted_files:,}",
+        f"Files changed:       {files_changed:,}",
         f"Secrets removed:     {n_removed:,} of {n_planned:,} found (distinct values)",
         f"Replacements made:   {total_redactions:,} in files, {sqlite_total:,} in databases",
         f"Errors:              {len(errors):,} file(s), {sqlite_errors:,} database(s) not cleaned, "
-        f"{sqlite_notes:,} database(s) with skipped tables",
+        f"{sqlite_notes:,} database(s) with incomplete cleanup",
         f"Still contain secrets after cleanup: {len(still_exposed):,} file(s)",
     ])
     if RICH:
@@ -1993,11 +1990,11 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         g.add_row(_mark, f"[dim]{timing}[/dim]")
         g.add_row("", "")
         g.add_row(f"[bold green]{n_removed:,}[/bold green]",
-                  f"{'secret' if n_removed == 1 else 'secrets'} removed from [bold]{_pl(total_redacted_files, 'file')}[/bold]  "
-                  f"[dim]({total_redactions:,} replacements)[/dim]{_of}")
+                  f"{'secret' if n_removed == 1 else 'secrets'} removed from [bold]{_pl(files_changed, 'file')}[/bold]  "
+                  f"[dim]({replacements})[/dim]{_of}")
         if sqlite_total:
             g.add_row(f"[bold green]{sqlite_total:,}[/bold green]",
-                      f"replacements in database history [dim]({n_db_changed:,} database(s))[/dim]")
+                      f"{'replacement' if sqlite_total == 1 else 'replacements'} in database history [dim]({n_db_changed:,} database(s))[/dim]")
         g.add_row("",
                   f"[dim]encrypted backup made first; last {max_backups} kept per tool "
                   f"(~/.agentscrub/backups/)[/dim]")
@@ -2012,7 +2009,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
                       "[red]database(s) could not be cleaned (see above)[/red]")
         if sqlite_notes:
             g.add_row(f"[yellow]{sqlite_notes}[/yellow]",
-                      "[yellow]database(s) cleaned, but some tables were skipped (see above)[/yellow]")
+                      "[yellow]database(s) with incomplete cleanup (see above)[/yellow]")
         _problems = bool(errors or still_exposed or sqlite_errors or sqlite_notes)
         _CON.print(Panel(
             g, box=box.ROUNDED, padding=(0, 2), expand=False,
@@ -2022,10 +2019,10 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         ))
     else:
         print(f"\n✓ Done ({timing})", flush=True)
-        print(f"  {_pl(n_removed, 'secret')} removed from {_pl(total_redacted_files, 'file')} ({total_redactions:,} replacements)"
+        print(f"  {_pl(n_removed, 'secret')} removed from {_pl(files_changed, 'file')} ({replacements})"
               + (f", of {n_planned:,} found" if n_removed < n_planned else ""), flush=True)
         if sqlite_total:
-            print(f"  {sqlite_total:,} replacements in database history ({n_db_changed:,} database(s))", flush=True)
+            print(f"  {_pl(sqlite_total, 'replacement')} in database history ({n_db_changed:,} database(s))", flush=True)
         print(f"  encrypted backup made first; last {max_backups} kept per tool (~/.agentscrub/backups/)", flush=True)
         if errors:
             print(f"  {len(errors)} errors", flush=True)
@@ -2034,7 +2031,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
         if sqlite_errors:
             print(f"  {sqlite_errors} database(s) could not be cleaned (see above)", flush=True)
         if sqlite_notes:
-            print(f"  {sqlite_notes} database(s) cleaned, but some tables were skipped (see above)", flush=True)
+            print(f"  {sqlite_notes} database(s) with incomplete cleanup (see above)", flush=True)
         print(flush=True)
 
     if errors or still_exposed or sqlite_errors or sqlite_notes:

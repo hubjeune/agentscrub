@@ -38,7 +38,11 @@ class TestRedactionSummary:
         ta, tb = two_tools
         f1, f2 = ta.path / "s1.jsonl", tb.path / "s2.jsonl"
         findings = {
-            f1: [_finding("JWT", "j1", 3), _finding("API Key", "k1", 100_000)],
+            f1: [
+                _finding("JWT", "j1", 3),
+                _finding("OpenAI Key", "k1", 100_000),
+                _finding("API Key", "g1", 50),
+            ],
             f2: [_finding("JWT", "j1", 2)],  # the same JWT, seen by a second tool
         }
         s = cli._redaction_summary([ta, tb], [f1, f2], findings)
@@ -46,7 +50,7 @@ class TestRedactionSummary:
         assert s["secrets"] == 2  # j1 and k1, not 100,005
         assert s["files"] == 2
         assert s["occurrences"] == 100_005
-        assert dict(s["by_type"]) == {"JWT": 1, "API Key": 1}  # by secret, not by hits
+        assert dict(s["by_type"]) == {"JWT": 1, "OpenAI Key": 1}  # by secret, not by hits
         per = s["per_target"]
         assert (
             len(per[ta]["secrets"]) + len(per[tb]["secrets"]) == 3
@@ -74,7 +78,7 @@ class TestSecretsRemoved:
         ok, failed = ta.path / "ok.jsonl", ta.path / "failed.jsonl"
         findings = {
             ok: [_finding("JWT", "j1", 1)],
-            failed: [_finding("JWT", "j1", 1), _finding("API Key", "k1", 1)],
+            failed: [_finding("JWT", "j1", 1), _finding("OpenAI Key", "k1", 1)],
         }
         # k1 only lives in the file that failed, so it is NOT removed
         assert cli._secrets_removed([ok], findings) == 1
