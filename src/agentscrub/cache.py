@@ -12,7 +12,7 @@ from pathlib import Path
 from .backup import BACKUP_ROOT
 
 _CACHE_DB = BACKUP_ROOT.parent / "state.db"   # ~/.agentscrub/state.db
-_CACHE_POLICY_VERSION = "5"
+_CACHE_POLICY_VERSION = "6"
 
 # A file is fingerprinted by its first and last _SAMPLE bytes, never by a full
 # read: re-reading every cached log on every run defeats the cache. For files

@@ -124,8 +124,7 @@ def preview(targets: list[ScanTarget], known: dict[str, str], progress=None) -> 
             path
             for target in targets
             for path in target.iter_files()
-            if any(path.match(pattern) for pattern in redact._SQLITE_GLOBS)
-            and not target.excluded_by_name(path)
+            if not target.excluded_by_name(path) and redact._sqlite_candidate(path)
         }
     )
     result.paths = paths

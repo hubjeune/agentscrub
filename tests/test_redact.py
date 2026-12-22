@@ -893,3 +893,38 @@ def test_installed_code_and_scratch_repos_are_not_history(fake_home, sample_secr
     stats = {}
     redact_sqlite({sample_secret}, targets, False, stats=stats)
     assert stats["checked"] == stats["errors"] == 0
+
+
+@pytest.mark.parametrize("decoded", [True, False])
+def test_rollout_masks_escaped_values_after_interrupted_record(fake_home, monkeypatch, decoded):
+    """The scan, report, writer and verification must agree on JSON-escaped values."""
+    from agentscrub import redact
+
+    path = fake_home / ".codex/archived_sessions/rollout-demo.jsonl"
+    path.parent.mkdir(parents=True)
+    value = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        + 'fictional "line" \\ sample'
+        + "\n-----END PRIVATE KEY-----"
+    )
+    encoded = json.dumps(value)[1:-1]
+    token = value if decoded else encoded
+    prefix = b'{"text":"unfinished\n'
+    record = json.dumps({"text": value, "next": "intact"}).encode() + b"\r\n"
+    path.write_bytes(prefix + record)
+    monkeypatch.setattr(redact, "_MAX_JSON_LINE_CHARS", 17)
+    assert grep_filter({token}, [path]) == [path]
+    for name in ("_WORKER_SECRETS", "_WORKER_TYPE_MAP", "_WORKER_PATTERNS_FILE"):
+        monkeypatch.setattr(redact, name, None)
+    redact._init_findings_worker({token}, {token: "private-key"})
+    _, rows = redact.file_findings_worker(str(path))
+    assert len(rows) == 1 and rows[0]["hits"] == 1
+    _, count, err = redact_file((str(path), frozenset({token}), False))
+    assert count == 1 and not err
+    data = path.read_bytes()
+    assert data.startswith(prefix) and len(data) == len(prefix + record)
+    assert json.loads(data[len(prefix) :]) == {
+        "text": "*" * len(encoded.encode()),
+        "next": "intact",
+    }
+    assert not grep_filter({token}, [path])

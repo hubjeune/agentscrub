@@ -187,7 +187,43 @@ def collect_files(targets: list[ScanTarget]) -> list[Path]:
     return sorted(set(files))
 
 
+def _is_rollout(path: Path) -> bool:
+    return path.match("rollout-*.jsonl") and any(
+        parent.name in {"sessions", "archived_sessions"} and parent.parent.name == ".codex"
+        for parent in path.parents
+    )
+
+
+def _rollout_forms(secrets: set[str] | frozenset[str]) -> dict[str, str]:
+    # Detectors may return the decoded value or its literal on-disk spelling.
+    # Only complete JSON string fragments can be replaced without splitting
+    # escapes, consuming delimiters or moving a record boundary.
+    forms = {}
+    for secret in secrets:
+        if not secret:
+            continue
+        encoded = json.dumps(secret, ensure_ascii=False)[1:-1]
+        forms[encoded] = secret
+        if encoded != secret:
+            try:
+                json.loads('"' + secret + '"')
+            except json.JSONDecodeError:
+                continue
+            forms.setdefault(secret, secret)
+    return forms
+
+
 def grep_filter(secrets: set[str], files: list[Path]) -> list[Path]:
+    forms = set(_rollout_forms(secrets))
+    if forms == secrets:
+        return _grep_filter(secrets, files)
+    ordinary, rollouts = [], []
+    for fp in files:
+        (rollouts if _is_rollout(fp) else ordinary).append(fp)
+    return _grep_filter(secrets, ordinary) + _grep_filter(forms, rollouts)
+
+
+def _grep_filter(secrets: set[str], files: list[Path]) -> list[Path]:
     if not secrets or not files:
         return []
     fd, pf = tempfile.mkstemp(prefix="agentscrub_patterns_", suffix=".txt")
@@ -469,7 +505,13 @@ def file_findings(
     """Safe per-file finding details for reports."""
     type_map = type_map or {}
     try:
-        counts = _count_secrets_streaming(secrets, fp)
+        if _is_rollout(fp):
+            forms = _rollout_forms(secrets)
+            counts = _collections.Counter()
+            for form, hits in _count_secrets_streaming(set(forms), fp).items():
+                counts[forms[form]] += hits
+        else:
+            counts = _count_secrets_streaming(secrets, fp)
     except Exception:
         return []
 
@@ -563,7 +605,9 @@ def file_findings_worker(fp_str: str) -> tuple[str, list[dict[str, object]]]:
     """Pool worker — returns (path_str, findings)."""
     secrets = _WORKER_SECRETS or set()
     type_map = _WORKER_TYPE_MAP or {}
-    if _WORKER_PATTERNS_FILE and secrets:
+    if _WORKER_PATTERNS_FILE and secrets and (
+        not _is_rollout(Path(fp_str)) or _rollout_forms(secrets).keys() == secrets
+    ):
         return fp_str, _file_findings_grep(secrets, type_map, Path(fp_str), _WORKER_PATTERNS_FILE)
     return fp_str, file_findings(secrets, Path(fp_str), type_map)
 
@@ -1030,14 +1074,14 @@ def _mask_rollout(inp, out, secrets: frozenset[str]) -> int:
     """Keep Codex's saved line positions valid, including across chunk boundaries."""
     # Codex seeks into the original UTF-8 rollout. Even reserializing an
     # unrelated field or normalizing CRLF can move the next record.
-    tokens = sorted((s for s in secrets if s and not re.search(r'["\\\r\n]', s)),
-                    key=len, reverse=True)
+    tokens = sorted(_rollout_forms(secrets), key=len, reverse=True)
     if not tokens:
         return 0
     # Consume JSON escapes as units so a quote in a message cannot end the
     # string. Match literal values without changing keys or punctuation.
-    pattern = re.compile(r'\\u[0-9a-fA-F]{4}|\\.|"|[{}\[\],:]|(' +
-                         "|".join(map(re.escape, tokens)) + ")")
+    pattern = re.compile(
+        "(" + "|".join(map(re.escape, tokens)) + r')|\\u[0-9a-fA-F]{4}|\\[^\r\n]|["{}\[\],:\r\n]'
+    )
     keep = max(6, len(tokens[0]))
     containers = []
     quoted = key = False
@@ -1052,7 +1096,11 @@ def _mask_rollout(inp, out, secrets: frozenset[str]) -> int:
             if match.start() >= limit:
                 break
             mark = match.group()
-            if match[1] and quoted and not key:
+            if mark in ("\r", "\n"):
+                # A truncated JSONL record cannot determine the next line's state.
+                containers.clear()
+                quoted = key = False
+            elif match[1] and quoted and not key:
                 if out:
                     out.write(text[start:match.start()])
                     out.write("*" * len(mark.encode()))
@@ -1084,10 +1132,7 @@ def redact_file(args: tuple) -> tuple[str, int, str | None]:
     """
     path_str, secrets, dry_run = args
     path = Path(path_str)
-    rollout = path.match("rollout-*.jsonl") and any(
-        parent.name in {"sessions", "archived_sessions"} and parent.parent.name == ".codex"
-        for parent in path.parents
-    )
+    rollout = _is_rollout(path)
     suffix = path.suffix or ".tmp"
     tmp = path.with_suffix(suffix + ".agentscrub_tmp")
     try:
@@ -1152,6 +1197,18 @@ def _init_redact_worker(secrets: set[str]) -> None:
 def redact_file_worker(path_str: str) -> tuple[str, int, str | None]:
     """Pool worker — secrets shared via initializer, always live (not dry_run)."""
     return redact_file((path_str, _REDACT_WORKER_SECRETS, False))
+
+
+def _sqlite_candidate(path: Path) -> bool:
+    if not any(path.match(pattern) for pattern in _SQLITE_GLOBS):
+        return False
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(16)
+    except OSError:
+        # Let the normal database path report an unreadable candidate.
+        return True
+    return not header or header == b"SQLite format 3\0"
 
 
 def _sqlite_ident(name: str) -> str:
@@ -1457,10 +1514,10 @@ def redact_sqlite(
         db_paths: list[Path] = []
         paths = only_paths if only_paths is not None else target.iter_files()
         for p in paths:
-            if (p in seen_dbs or not any(p.match(pattern) for pattern in _SQLITE_GLOBS)
-                    or not p.is_relative_to(target.path) or target.excluded(p)
-                    or ".." in p.parts or not p.resolve().is_relative_to(target.path.resolve())
-                    or p.is_symlink() or not p.is_file()):
+            if (p in seen_dbs or not p.is_relative_to(target.path) or target.excluded(p)
+                    or ".." in p.parts or p.is_symlink() or not p.is_file()
+                    or (only_paths is not None and not p.resolve().is_relative_to(target.path.resolve()))
+                    or not _sqlite_candidate(p)):
                 continue
             seen_dbs.add(p)
             db_paths.append(p)

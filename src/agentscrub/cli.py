@@ -1263,13 +1263,13 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
     databases = preview(targets, _all_typed, progress=_db_progress)
     if databases.paths:
         p(f"  [dim]{_pl(len(databases.paths), 'database')} checked in {time.perf_counter()-db_start:.0f}s[/dim]")
-    elif not _needs_scan:
-        n_total = len(_phase1_scanned_files)
-        p(f"\n[bold green]Nothing new: all {n_total:,} files are unchanged since the last check.[/bold green]\n")
-        return
     for line in databases.lines:
         p(_escape_markup(line))
-    if not all_secrets and not databases.lines:
+    if not _needs_scan and databases.cached == len(databases.paths):
+        n_total = len(_phase1_scanned_files) + databases.cached
+        p(f"\n[bold green]Nothing new: all {n_total:,} files are unchanged since the last check.[/bold green]\n")
+        return
+    if not all_secrets and not databases.findings and not databases.errors:
         mark_clean(_needs_scan, _plan)
         p("\n[bold green]Clean — no credential patterns found.[/bold green]\n")
         return
@@ -1371,7 +1371,7 @@ def cmd_scan_or_run(subcmd: str, ns: argparse.Namespace) -> int | None:
 
     findings_by_file: dict[Path, list[dict[str, object]]] = {}
     full_report_path: Path | None = None
-    if flagged or preserved or databases.lines:
+    if flagged or preserved or databases.errors:
         from .redact import _init_findings_worker, file_findings_worker
 
         # Sort largest-first so the longest-running files start at t=0 and the

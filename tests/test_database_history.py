@@ -210,3 +210,34 @@ def test_account_preserved_while_transcript_is_cleaned(history, sample_secret, m
     assert invoke("run") == 0
     assert account.read_bytes() == original
     assert json.loads(transcript.read_text()) == {"text": "[REDACTED]"}
+
+
+def test_clean_and_cached_scans_keep_notices_without_empty_audits(history, capsys):
+    """Clean database previews must not force file mapping or empty reports."""
+    _, writer, _ = history
+    writer.execute("UPDATE session_part SET data='ordinary message'")
+    writer.execute("CREATE TABLE credential(value TEXT)")
+    writer.commit()
+    for expected in ("Clean —", "Nothing new:"):
+        assert not invoke("scan")
+        output = capsys.readouterr().out
+        assert expected in output and "action=report_only" in output
+        assert "Phase 2" not in output and not list(cli.LOG_DIR.glob("scan-*.txt"))
+
+
+def test_unrelated_db_extension_does_not_hide_corrupt_sqlite(history, capsys, sample_secret):
+    """Ignore thumbnail caches, but fail closed on a broken SQLite database."""
+    db, _, _ = history
+    thumbs = db.parent / "Thumbs.db"
+    data = bytes.fromhex("d0cf11e0a1b11ae1") + bytes(504)
+    thumbs.write_bytes(data)
+    assert not invoke("scan")
+    assert "Databases checked: 1" in capsys.readouterr().out
+    stats = {}
+    redact.redact_sqlite(
+        {sample_secret}, discover.discover(), False, only_paths={thumbs}, stats=stats
+    )
+    assert stats["checked"] == stats["errors"] == 0 and thumbs.read_bytes() == data
+    (db.parent / "damaged.db").write_bytes(b"SQLite format 3\0" + bytes(4096))
+    assert invoke("scan") == 1
+    assert "damaged.db: database scan incomplete" in capsys.readouterr().out
