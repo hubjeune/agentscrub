@@ -241,3 +241,39 @@ def test_unrelated_db_extension_does_not_hide_corrupt_sqlite(history, capsys, sa
     (db.parent / "damaged.db").write_bytes(b"SQLite format 3\0" + bytes(4096))
     assert invoke("scan") == 1
     assert "damaged.db: database scan incomplete" in capsys.readouterr().out
+
+
+def test_compact_sparse_text_primary_key_after_deletion(history, monkeypatch, capsys):
+    """The chosen policy lets OpenCode compact after deleting a keyed message."""
+    _, writer, _ = history
+    writer.execute("CREATE TABLE message(id TEXT PRIMARY KEY, body TEXT)")
+    writer.execute("INSERT INTO message VALUES ('a','first'),('b',zeroblob(65536)),('c','last')")
+    writer.execute("DELETE FROM message WHERE id='b'")
+    writer.commit()
+    assert writer.execute("PRAGMA freelist_count").fetchone()[0] > 0
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert invoke("run") == 0
+    assert "1 secret removed" in capsys.readouterr().out
+    assert writer.execute("PRAGMA freelist_count").fetchone()[0] == 0
+    assert writer.execute("SELECT id, body FROM message ORDER BY id").fetchall() == [
+        ("a", "first"),
+        ("c", "last"),
+    ]
+
+
+@pytest.mark.parametrize("reference", ["trigger", "virtual"])
+def test_compaction_guards_referenced_keyed_rowids(history, reference, sample_secret):
+    """A trigger or virtual index may rely on rowids even with a declared key."""
+    _, writer, _ = history
+    writer.execute('CREATE TABLE "chat messages"(id TEXT PRIMARY KEY, body TEXT)')
+    writer.execute('INSERT INTO "chat messages"(rowid,id,body) VALUES(42,?,?)', ("a", "retained"))
+    if reference == "trigger":
+        writer.execute(
+            'CREATE TRIGGER lookup AFTER INSERT ON session_part BEGIN SELECT rowid FROM "CHAT MESSAGES"; END'
+        )
+    else:
+        writer.execute("CREATE VIRTUAL TABLE search USING fts5(body, content='chat messages')")
+    writer.commit()
+    count, results = redact.redact_sqlite({sample_secret}, discover.discover(), False)
+    assert count == 1 and "preserving rowids" in (results[0][2] or "")
+    assert writer.execute('SELECT rowid FROM "chat messages"').fetchone()[0] == 42

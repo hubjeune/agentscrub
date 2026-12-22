@@ -1375,8 +1375,14 @@ def _redact_table(
 
 
 def _can_compact(con: sqlite3.Connection) -> bool:
-    # VACUUM may renumber implicit rowids. A sparse sequence can be referenced
-    # by other tables or external readers even without a declared foreign key.
+    # VACUUM may renumber implicit rowids. Trust declared keys unless a
+    # trigger or virtual table could also address the table by rowid.
+    dependencies = [
+        sql for (sql,) in con.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "OR (type='table' AND sql LIKE 'CREATE VIRTUAL TABLE%')"
+        ) if sql
+    ]
     for name, sql in _tables(con):
         definition = (sql or "").upper()
         if "WITHOUT ROWID" in definition or definition.startswith("CREATE VIRTUAL TABLE"):
@@ -1386,6 +1392,13 @@ def _can_compact(con: sqlite3.Connection) -> bool:
         keys = [col for col in cols if col[5]]
         if len(keys) == 1 and keys[0][2].upper() == "INTEGER":
             continue
+        if keys:
+            # Include quoted identifiers and FTS content='table' arguments.
+            # Ambiguous mentions conservatively retain the sparse-rowid guard.
+            spellings = {name, *(name.replace(q, q * 2) for q in ("'", '"', "`"))}
+            reference = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, spellings)) + r")(?!\w)", re.I)
+            if not any(reference.search(sql) for sql in dependencies):
+                continue
         if any(col[1].casefold() == "rowid" for col in cols):
             return False
         first, last, size = con.execute(
