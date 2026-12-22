@@ -28,15 +28,28 @@ class Preview:
     cached: int = 0
 
 
-def _cells(con: sqlite3.Connection, columns):
+def _cells(con: sqlite3.Connection, columns, db_path: Path | None = None):
     for table, column in columns:
         name = redact._sqlite_ident(column)
-        query = f"SELECT {name} FROM {redact._sqlite_ident(table)} WHERE typeof({name})='text'"
-        for (value,) in con.execute(query):
+        table_sql = redact._sqlite_ident(table)
+        query = f"SELECT {name} FROM {table_sql} WHERE typeof({name})='text'"
+        params = []
+        guard_cols = None
+        for _value_col, key_col, keys in redact._sqlite_row_guards(db_path, table, [column]):
+            if guard_cols is None:
+                guard_cols = {
+                    row[1] for row in con.execute(f"PRAGMA table_info({table_sql})")
+                }
+            if key_col not in guard_cols:
+                continue
+            marks = ", ".join("?" for _ in keys)
+            query += f" AND {redact._sqlite_ident(key_col)} NOT IN ({marks})"
+            params.extend(sorted(keys))
+        for (value,) in con.execute(query, params):
             yield table, column, value
 
 
-def _detect(con, columns):
+def _detect(con, columns, db_path: Path | None = None):
     detected = {}
     with tempfile.TemporaryDirectory(prefix="agentscrub_text_") as td:
         directory = Path(td)
@@ -57,7 +70,7 @@ def _detect(con, columns):
             )
 
         overlap = min(secrets.RESUME_OVERLAP, secrets.CHUNK_BYTES // 2)
-        for _, _, value in _cells(con, columns):
+        for _, _, value in _cells(con, columns, db_path):
             data = value.encode() + b"\n"
             if batch and len(batch) + len(data) > secrets.CHUNK_BYTES:
                 flush()
@@ -80,15 +93,27 @@ def _inspect(path, known, detect):
             if table.casefold() == "credential":
                 lines.append(f"{path.name}: {redact._AUTH_NOTE}")
                 continue
-            _, names = redact._columns(con, table)
+            cols, names = redact._columns(con, table)
+            col_names = {row[1] for row in cols}
+            table_sql = redact._sqlite_ident(table)
+            for _value_col, key_col, keys in redact._sqlite_row_guards(path, table, names):
+                if key_col not in col_names:
+                    continue
+                key_sql = redact._sqlite_ident(key_col)
+                for key in sorted(keys):
+                    present = con.execute(
+                        f"SELECT 1 FROM {table_sql} WHERE {key_sql} = ? LIMIT 1", (key,)
+                    ).fetchone()
+                    if present:
+                        lines.append(f"{path.name}: {key}: {redact._APP_STATE_NOTE}")
             columns.extend((table, name) for name in names)
         labels = secrets.all_typed(
-            {"known": known, "database": _detect(con, columns) if detect else {}}
+            {"known": known, "database": _detect(con, columns, path) if detect else {}}
         )
         counts = Counter()
         locations = Counter()
         if labels:
-            for table, column, value in _cells(con, columns):
+            for table, column, value in _cells(con, columns, path):
                 for token in labels:
                     if len(token) >= 8 and token in value:
                         hits = value.count(token)
