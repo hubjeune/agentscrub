@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from agentscrub import backup, cli, discover, redact, secrets
+from agentscrub import history as db_history
 
 
 @pytest.fixture
@@ -277,3 +279,76 @@ def test_compaction_guards_referenced_keyed_rowids(history, reference, sample_se
     count, results = redact.redact_sqlite({sample_secret}, discover.discover(), False)
     assert count == 1 and "preserving rowids" in (results[0][2] or "")
     assert writer.execute('SELECT rowid FROM "chat messages"').fetchone()[0] == 42
+
+
+def make_codex_state(path: Path, protected_value: str, other_value: str | None = None) -> Path:
+    db = path / ".codex-global-state.sqlite"
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE settings(scope TEXT, key TEXT, value TEXT)")
+        con.execute(
+            "INSERT INTO settings VALUES('user', 'electron-mac-push-deregistration-token', ?)",
+            (protected_value,),
+        )
+        if other_value is not None:
+            con.execute(
+                "INSERT INTO settings VALUES('user', 'prompt-history', ?)",
+                (other_value,),
+            )
+        con.commit()
+    return db
+
+
+def test_codex_push_token_row_is_not_rewritten(tmp_path, sample_secret):
+    protected = json.dumps({"kind": "workspace", "token": sample_secret})
+    db = make_codex_state(tmp_path, protected, f"text {sample_secret}")
+    target = discover.ScanTarget(tmp_path, "codex", "Codex")
+
+    total, _ = redact.redact_sqlite({sample_secret}, [target], False, use_cache=False)
+
+    assert total == 1  # only prompt-history; the push-token row is app state
+    with closing(sqlite3.connect(db)) as con:
+        assert (
+            con.execute(
+                "SELECT value FROM settings WHERE key='electron-mac-push-deregistration-token'"
+            ).fetchone()[0]
+            == protected
+        )
+        assert (
+            con.execute("SELECT value FROM settings WHERE key='prompt-history'").fetchone()[0]
+            == "text [REDACTED]"
+        )
+
+
+def test_codex_push_token_is_not_detected_as_a_database_finding(
+    tmp_path, monkeypatch, sample_secret
+):
+    protected = json.dumps({"kind": "workspace", "token": sample_secret})
+    db = make_codex_state(tmp_path, protected)
+
+    def detect(directory):
+        data = b"".join(p.read_bytes() for p in directory.iterdir())
+        return {sample_secret: "jwt"} if sample_secret.encode() in data else {}
+
+    monkeypatch.setattr(secrets, "_gitleaks", detect)
+    monkeypatch.setattr(secrets, "_titus", lambda d: {})
+    monkeypatch.setattr(secrets, "_trufflehog", lambda d: {})
+    target = discover.ScanTarget(tmp_path, "codex", "Codex")
+
+    result = db_history.preview([target], {})
+    assert result.paths == [db]
+    assert result.findings == {}
+    assert any(
+        "electron-mac-push-deregistration-token" in line and "report_only" in line
+        for line in result.lines
+    )
+
+    # The same value in a real history row is still detected and redactable.
+    with closing(sqlite3.connect(db)) as con:
+        con.execute(
+            "INSERT INTO settings VALUES('user', 'prompt-history', ?)",
+            (f"text {sample_secret}",),
+        )
+        con.commit()
+    result = db_history.preview([target], {})
+    assert [f["_secret"] for f in result.findings[db]] == [sample_secret]
+    assert result.findings[db][0]["hits"] == 1
