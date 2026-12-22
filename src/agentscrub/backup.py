@@ -4,9 +4,11 @@ from __future__ import annotations
 import hmac
 import os
 import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -205,12 +207,25 @@ def _tar_dir_contents(source: Path, tar_path: Path) -> None:
 
 def _tar_files(source: Path, files: list[Path], tar_path: Path) -> None:
     with tarfile.open(tar_path, "w:gz") as tf:
-        for fp in sorted(set(files)):
+        included = set(files)
+        for fp in sorted(included):
+            if fp.name.endswith(("-shm", "-wal")) and Path(str(fp)[:-4]) in included:
+                continue
             try:
                 rel = fp.relative_to(source)
             except ValueError:
                 continue
-            if fp.exists() and fp.is_file():
+            if fp.suffix in _SQLITE_SUFFIXES:
+                # Archive one coherent image, including committed WAL pages.
+                # Rollback removes stale sidecars; SQLite rebuilds them on open.
+                from .redact import _open_sqlite
+                with tempfile.TemporaryDirectory() as td:
+                    image = Path(td) / "backup.db"
+                    with _open_sqlite(fp, True) as src, closing(sqlite3.connect(image)) as dst:
+                        src.backup(dst)
+                    shutil.copymode(fp, image)
+                    tf.add(image, arcname=rel.as_posix())
+            elif fp.exists() and fp.is_file():
                 tf.add(fp, arcname=rel.as_posix())
 
 

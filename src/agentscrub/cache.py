@@ -12,7 +12,7 @@ from pathlib import Path
 from .backup import BACKUP_ROOT
 
 _CACHE_DB = BACKUP_ROOT.parent / "state.db"   # ~/.agentscrub/state.db
-_CACHE_POLICY_VERSION = "3"
+_CACHE_POLICY_VERSION = "4"
 
 # A file is fingerprinted by its first and last _SAMPLE bytes, never by a full
 # read: re-reading every cached log on every run defeats the cache. For files
@@ -311,7 +311,7 @@ def db_state(db_path: Path) -> str | None:
     for suffix in ("", "-wal", "-shm"):
         try:
             st = Path(str(db_path) + suffix).stat()
-            parts.append(f"{st.st_mtime_ns}:{st.st_size}")
+            parts.append(f"{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}")
         except FileNotFoundError:
             parts.append("-")
         except OSError:

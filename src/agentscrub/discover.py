@@ -213,7 +213,7 @@ _REGISTRY: list[dict] = [
         tool="opencode",
         display="OpenCode",
         dirs=["~/.local/share/opencode"],
-        exclude_files={"auth.json", "mcp-auth.json"},
+        exclude_files={"auth.json", "mcp-auth.json", "account.json"},
     ),
     dict(
         tool="opencode-config",
