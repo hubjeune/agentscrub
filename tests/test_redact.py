@@ -55,6 +55,13 @@ class TestManagedCredentials:
         p.write_text("{}")
         assert is_managed_credential_file(p)
 
+    @pytest.mark.parametrize("name", ["auth.json", "mcp-auth.json", "models.json"])
+    def test_pi_auth_files_managed(self, fake_home: Path, name: str) -> None:
+        p = fake_home / ".pi" / "agent" / name
+        p.parent.mkdir(parents=True)
+        p.write_text("{}")
+        assert is_managed_credential_file(p)
+
 
 class TestLabelPrecision:
     def test_low_signal_labels(self) -> None:

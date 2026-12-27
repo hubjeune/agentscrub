@@ -75,3 +75,42 @@ class TestDiscover:
         tools = {t.tool for t in targets}
         assert "antigravity" in tools
         assert "antigravity-app" in tools
+
+    def test_pi_history_dirs_are_scoped_targets(self, fake_home: Path) -> None:
+        root = fake_home / ".pi" / "agent"
+        for folder in (
+            "sessions",
+            "swarm",
+            "claude-bridge/sessions",
+            "server",
+            "managed-runtime/releases/1",
+            "npm/node_modules/pkg",
+            "bin",
+            "mcp-oauth",
+        ):
+            (root / folder).mkdir(parents=True)
+        (root / "sessions" / "s.jsonl").write_text("{}")
+        (root / "swarm" / "board.jsonl").write_text("{}")
+        (root / "claude-bridge" / "sessions" / "s.json").write_text("{}")
+        (root / "server" / "daemon.log").write_text("log")
+        (root / "managed-runtime" / "releases" / "1" / "app.js").write_text("x")
+        (root / "npm" / "node_modules" / "pkg" / "index.js").write_text("x")
+        (root / "bin" / "pi").write_text("x")
+        (root / "mcp-oauth" / "token.json").write_text("{}")
+        (root / "auth.json").write_text("{}")
+        (root / "models.json").write_text("{}")
+
+        targets = [t for t in discover() if t.tool == "pi"]
+        assert {t.path.relative_to(root).as_posix() for t in targets} == {
+            "sessions",
+            "swarm",
+            "claude-bridge/sessions",
+            "server",
+        }
+        files = {p.relative_to(root).as_posix() for target in targets for p in target.iter_files()}
+        assert files == {
+            "sessions/s.jsonl",
+            "swarm/board.jsonl",
+            "claude-bridge/sessions/s.json",
+            "server/daemon.log",
+        }

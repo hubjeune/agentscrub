@@ -65,6 +65,9 @@ _MANAGED_CREDENTIAL_FILES = frozenset({
     ".local/share/opencode/account.json",
     ".local/share/opencode/auth.json",
     ".local/share/opencode/mcp-auth.json",
+    ".pi/agent/auth.json",
+    ".pi/agent/mcp-auth.json",
+    ".pi/agent/models.json",
     ".config/opencode/opencode.json",
     ".config/opencode/opencode.jsonc",
     ".config/opencode/tui.json",
@@ -105,6 +108,9 @@ _MANAGED_CREDENTIAL_SUFFIXES = (
     ("opencode", "account.json"),
     ("opencode", "auth.json"),
     ("opencode", "mcp-auth.json"),
+    (".pi", "agent", "auth.json"),
+    (".pi", "agent", "mcp-auth.json"),
+    (".pi", "agent", "models.json"),
     (".config", "opencode", "opencode.json"),
     (".config", "opencode", "opencode.jsonc"),
     (".config", "opencode", "tui.json"),
@@ -1229,6 +1235,32 @@ def _sqlite_unique_columns(con: sqlite3.Connection, table: str) -> set[str]:
 _BUSY_MS = 5000
 _AUTH_NOTE = "credential: action=report_only (live sign-in preserved)"
 
+# Application-state rows whose token-shaped values are not reusable secrets.
+# Keyed by (database filename, table, key column, value column) -> key values.
+# Both the detector preview and the rewrite pass skip these rows, so a JWT in
+# Codex's push-notification state is never mistaken for a leaked credential.
+_PROTECTED_SQLITE_ROWS = {
+    (".codex-global-state.sqlite", "settings", "key", "value"): frozenset({
+        "electron-mac-push-deregistration-token",
+    }),
+}
+_APP_STATE_NOTE = "app state: action=report_only (not a reusable credential)"
+
+
+def _sqlite_row_guards(
+    db_path: Path | None, table: str, columns: list[str] | None = None
+) -> list[tuple[str, str, frozenset[str]]]:
+    """Protected (value column, key column, key values) for one table."""
+    if db_path is None:
+        return []
+    guards = []
+    for (db_name, tname, key_col, value_col), keys in _PROTECTED_SQLITE_ROWS.items():
+        if db_path.name == db_name and table == tname and (
+            columns is None or value_col in columns
+        ):
+            guards.append((value_col, key_col, keys))
+    return guards
+
 
 @contextmanager
 def _open_sqlite(db_path: Path, read_only: bool):
@@ -1298,13 +1330,22 @@ def _redact_table(
     secrets: set[str],
     dry_run: bool,
     clean_seen: set[bytes],
+    db_path: Path | None = None,
 ) -> int:
     """Redact (or count) secrets in one table's text columns. Returns replacements."""
     table_sql = _sqlite_ident(tname)
     cols, text_cols = _columns(con, tname)
     if not text_cols:
         return 0
-    col_list = ", ".join(_sqlite_ident(c) for c in text_cols)
+    col_names = {r[1] for r in cols}
+    guards = [
+        guard
+        for guard in _sqlite_row_guards(db_path, tname, text_cols)
+        if guard[1] in col_names
+    ]
+    guard_key_cols = list(dict.fromkeys(key_col for _, key_col, _ in guards))
+    select_cols = list(text_cols) + [c for c in guard_key_cols if c not in text_cols]
+    col_list = ", ".join(_sqlite_ident(c) for c in select_cols)
 
     # Rows are addressed by rowid, or by the primary key for WITHOUT ROWID
     # tables (which have no rowid at all).
@@ -1342,7 +1383,14 @@ def _redact_table(
         last = tuple(rows[-1][:nkey])
         for row in rows:
             key = tuple(row[:nkey])
-            for i, val in enumerate(row[nkey:]):
+            selected = dict(zip(select_cols, row[nkey:], strict=True))
+            for col in text_cols:
+                if any(
+                    col == value_col and selected.get(key_col) in keys
+                    for value_col, key_col, keys in guards
+                ):
+                    continue
+                val = selected[col]
                 if not val or not isinstance(val, str):
                     continue
                 digest = None
@@ -1367,7 +1415,7 @@ def _redact_table(
                     count += n
                     if not dry_run:
                         con.execute(
-                            f"UPDATE {table_sql} SET {_sqlite_ident(text_cols[i])} = ?"
+                            f"UPDATE {table_sql} SET {_sqlite_ident(col)} = ?"
                             f" WHERE {where_sql}",
                             (new_val, *key),
                         )
@@ -1464,7 +1512,9 @@ def _redact_one_db(db_path: Path, secrets: set[str], dry_run: bool,
                 continue
             try:
                 con.execute("SAVEPOINT scrub_table")
-                count = _redact_table(con, tname, create_sql, secrets, dry_run, clean_seen)
+                count = _redact_table(
+                    con, tname, create_sql, secrets, dry_run, clean_seen, db_path
+                )
                 con.execute("RELEASE scrub_table")
                 db_count += count
             except Exception as e:
@@ -1481,7 +1531,7 @@ def _redact_one_db(db_path: Path, secrets: set[str], dry_run: bool,
             if expected_state:
                 try:
                     remaining = sum(
-                        _redact_table(con, name, sql, secrets, True, set())
+                        _redact_table(con, name, sql, secrets, True, set(), db_path)
                         for name, sql in _tables(con) if name.casefold() != "credential"
                     )
                     if remaining:

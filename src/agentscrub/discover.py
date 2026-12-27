@@ -247,6 +247,20 @@ _REGISTRY: list[dict] = [
         exclude_files={"opencode.json", "opencode.jsonc", "tui.json", "tui.jsonc"},
     ),
     dict(
+        tool="pi",
+        display="Pi",
+        # Pi keeps history in several sibling directories. `dirs` keeps its
+        # first-existing-wins behavior; `extra_dirs` adds the remaining
+        # history locations. The runtime/package/auth trees (managed-runtime,
+        # npm, bin, mcp-oauth, models.json, ...) are deliberately not targets.
+        dirs=["~/.pi/agent/sessions"],
+        extra_dirs=[
+            "~/.pi/agent/swarm",
+            "~/.pi/agent/claude-bridge/sessions",
+            "~/.pi/agent/server",
+        ],
+    ),
+    dict(
         tool="crush",
         display="Crush (Charm)",
         dirs=["~/.local/share/crush"],
@@ -286,32 +300,47 @@ _REGISTRY: list[dict] = [
 ]
 
 
+def _expand(raw: str) -> list[Path]:
+    expanded = str(Path(raw).expanduser())
+    if any(ch in raw for ch in "*?["):
+        return [Path(p) for p in sorted(glob(expanded))]
+    return [Path(expanded)]
+
+
+def _make_target(spec: dict, path: Path) -> ScanTarget:
+    return ScanTarget(
+        path=path.expanduser(),
+        tool=spec["tool"],
+        display=spec["display"],
+        exclude_dirs=frozenset(spec.get("exclude_dirs", set())),
+        exclude_files=frozenset(spec.get("exclude_files", set())),
+        exclude_suffixes=frozenset(spec.get("exclude_suffixes", set())),
+    )
+
+
 def discover(extra: list[Path] | None = None) -> list[ScanTarget]:
     """Return every known AI-tool dir that exists on this machine, plus any extras."""
     targets: list[ScanTarget] = []
     seen: set[Path] = set()
 
+    def add(spec: dict, path: Path) -> bool:
+        path = path.expanduser()
+        if not path.exists() or path in seen:
+            return False
+        seen.add(path)
+        targets.append(_make_target(spec, path))
+        return True
+
     for spec in _REGISTRY:
+        matched = False
         for raw in spec["dirs"]:
-            expanded = str(Path(raw).expanduser())
-            paths = [Path(p) for p in sorted(glob(expanded))] if any(ch in raw for ch in "*?[") else [Path(expanded)]
-            matched = False
-            for p in paths:
-                p = p.expanduser()
-                if not p.exists() or p in seen:
-                    continue
-                seen.add(p)
-                targets.append(ScanTarget(
-                    path=p,
-                    tool=spec["tool"],
-                    display=spec["display"],
-                    exclude_dirs=frozenset(spec.get("exclude_dirs", set())),
-                    exclude_files=frozenset(spec.get("exclude_files", set())),
-                    exclude_suffixes=frozenset(spec.get("exclude_suffixes", set())),
-                ))
-                matched = True
+            for path in _expand(raw):
+                matched = add(spec, path) or matched
             if matched:
                 break  # only first existing dir per tool
+        for raw in spec.get("extra_dirs", []):
+            for path in _expand(raw):
+                add(spec, path)
 
     for p in (extra or []):
         p = p.expanduser().resolve()
